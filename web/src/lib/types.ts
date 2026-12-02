@@ -159,6 +159,11 @@ export interface DeviceAlarm {
   catalog?: AlarmCatalogEntry
 }
 
+export interface DeviceAlarmListResponse {
+  items: DeviceAlarm[]
+  page: Page
+}
+
 export interface AlarmCatalogEntry {
   name: string
   probable_cause: string

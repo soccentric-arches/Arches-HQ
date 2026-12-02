@@ -91,6 +91,7 @@ const soloAlarms = computed(() => alarms.value.filter((a) => !correlationGroups.
 
 function groupHeadline(g: CorrelationGroup) {
   const head = g.members[0]
+  if (!head) return ''
   const label = head.name || alarmHex(head.alarm_code)
   return g.members.length === 2
     ? `${label} + 1 correlated alarm`
