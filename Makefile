@@ -1,0 +1,146 @@
+# Arches-HQ — top-level entry point.
+# Wraps: docker compose (MinIO), the Python venv (api +
+# agent-gateway), and the Vue frontend. See IMPLEMENTATION_PLAN.md §0.
+
+.DEFAULT_GOAL := help
+
+SHELL := /bin/bash
+CURDIR := $(shell pwd)
+ROOT := $(CURDIR)
+VENV := $(CURDIR)/.venv
+PY := $(VENV)/bin/python
+PIP := $(VENV)/bin/pip
+COMPOSE := docker compose -f infra/docker-compose.yml -p archeshq
+RUN_DIR := $(CURDIR)/.run
+
+DATABASE_URL ?= sqlite+aiosqlite:///$(ROOT)/storage/hq.sqlite
+TENANT ?= Dev Tenant
+TEST_DATABASE_URL ?= sqlite+aiosqlite:////tmp/archeshq-test.sqlite
+S3_ENDPOINT_URL ?= http://localhost:9000
+
+.PHONY: help doctor install db-up db-down migrate seed seed-devices run stop logs test test-api test-gateway test-web lint lint-api lint-gateway lint-web build clean
+
+
+
+doctor: ## check prerequisites (docker, python3, node)
+	@command -v docker >/dev/null || { echo "docker not found"; exit 1; }
+	@command -v python3 >/dev/null || { echo "python3 not found"; exit 1; }
+	@command -v node >/dev/null || { echo "node not found"; exit 1; }
+	@echo "all prerequisites found"
+
+$(VENV)/bin/activate:
+	python3 -m venv $(VENV)
+
+install: $(VENV)/bin/activate ## create venv, install api/agent-gateway/web deps
+	$(PIP) install --quiet --upgrade pip
+	$(PIP) install --quiet -e ./api[dev] -e ./agent-gateway[dev]
+	cd web && npm install
+
+db-up: ## start MinIO (docker compose); HQ runs on SQLite in storage/
+	$(COMPOSE) up -d
+	@echo "waiting for minio..."
+	@until docker exec $$($(COMPOSE) ps -q minio) mc ready local >/dev/null 2>&1; do sleep 1; done
+	@docker run --rm --network archeshq_default -e MC_HOST_local=http://archeshq:archeshq-dev-secret@minio:9000 \
+		minio/mc mb -p local/archeshq >/dev/null 2>&1 || true
+	@echo "minio ready (bucket: archeshq); HQ database: storage/hq.sqlite"
+
+db-down: ## stop them (data persists under storage/)
+	# --remove-orphans also kills containers left over from services that
+	# were deleted from docker-compose.yml (e.g. the removed keycloak dev stack).
+	$(COMPOSE) down --remove-orphans
+
+migrate: ## alembic upgrade head
+	ARCHESHQ_DATABASE_URL=$(DATABASE_URL) $(VENV)/bin/alembic upgrade head
+
+seed:
+	@test -n "$(EMAIL)" || { echo "usage: make seed EMAIL=you@example.com PASSWORD=changeme123"; exit 1; }
+	@test -n "$(PASSWORD)" || { echo "usage: make seed EMAIL=you@example.com PASSWORD=changeme123"; exit 1; }
+	cd api && ARCHESHQ_DATABASE_URL=$(DATABASE_URL) $(PY) -m scripts.seed_dev --email $(EMAIL) --password $(PASSWORD)
+
+seed-devices: ## ensure the nine <platform>-0001 devices, remove any other device
+	cd api && ARCHESHQ_DATABASE_URL=$(DATABASE_URL) $(PY) -m scripts.seed_dev --devices-only --tenant "$(TENANT)"
+
+# Each service is launched as `(cd dir && exec env VARS nohup cmd) &` --
+# the `exec` makes the subshell replace its own process image with the
+# final command instead of forking a child for it, so `$!` (captured right
+# after) is the PID of the actual long-running server, not a wrapper shell.
+# Without this, `make stop` kills the wrapper and orphans the real process.
+run: db-up migrate ## start db + api + agent-gateway + web in the background
+	@mkdir -p $(RUN_DIR)
+	@echo "starting api, agent-gateway, web..."
+	@(cd api && exec env ARCHESHQ_DATABASE_URL=$(DATABASE_URL) ARCHESHQ_S3_ENDPOINT_URL=$(S3_ENDPOINT_URL) \
+		nohup $(PY) -m uvicorn app.main:app --host 0.0.0.0 --port 8000 > $(RUN_DIR)/api.log 2>&1) & echo $$! > $(RUN_DIR)/api.pid
+	@(cd agent-gateway && exec env ARCHESHQ_DATABASE_URL=$(DATABASE_URL) ARCHESHQ_S3_ENDPOINT_URL=$(S3_ENDPOINT_URL) \
+		nohup $(PY) -m gateway.server > $(RUN_DIR)/gateway.log 2>&1) & echo $$! > $(RUN_DIR)/gateway.pid
+	@(cd web && exec nohup ./node_modules/.bin/vite --host 0.0.0.0 --port 5173 > $(RUN_DIR)/web.log 2>&1) & echo $$! > $(RUN_DIR)/web.pid
+	@sleep 1
+	@LAN_IP=$$(hostname -I 2>/dev/null | awk '{print $$1}'); \
+	echo "web:      http://$$LAN_IP:5173   (open this on every device, including this host)"; \
+	echo "api:      http://$$LAN_IP:8000"; \
+	echo "gateway:  $$LAN_IP:50051 (gRPC)"; \
+	echo ""; \
+	echo "login:    admin@example.com / devpassword"; \
+	echo "          (first time: make seed EMAIL=admin@example.com PASSWORD=devpassword)"; \
+	echo ""; \
+	echo "logs:     make logs   |   stop:  make stop"
+
+stop: ## stop everything 'make run' started
+	-@for f in $(RUN_DIR)/*.pid; do [ -f "$$f" ] && kill $$(cat "$$f") 2>/dev/null; rm -f "$$f"; done
+	@echo "background services stopped (db left running -- 'make db-down' to stop it too)"
+
+logs: ## tail logs for the background services
+	@tail -n 100 -f $(RUN_DIR)/api.log $(RUN_DIR)/gateway.log $(RUN_DIR)/web.log
+
+test: test-api test-gateway test-web ## run api + agent-gateway + web test suites
+
+test-api:
+	cd api && ARCHESHQ_TEST_DATABASE_URL=$(TEST_DATABASE_URL) ARCHESHQ_S3_ENDPOINT_URL=$(S3_ENDPOINT_URL) \
+		$(VENV)/bin/python -m pytest -q
+
+test-gateway:
+	cd agent-gateway && ARCHESHQ_TEST_DATABASE_URL=$(TEST_DATABASE_URL) ARCHESHQ_S3_ENDPOINT_URL=$(S3_ENDPOINT_URL) \
+		$(VENV)/bin/python -m pytest -q
+
+test-web:
+	cd web && npx vitest run
+
+lint: lint-api lint-gateway lint-web ## run ruff (api, agent-gateway) + eslint/oxlint (web)
+
+lint-api:
+	$(VENV)/bin/ruff check api
+
+lint-gateway:
+	$(VENV)/bin/ruff check agent-gateway
+
+lint-web:
+	cd web && npm run lint && npx vue-tsc --noEmit
+
+build: docker-build ## Build web frontend + backend images (Docker — fleet default)
+
+clean: ## remove venv, node_modules, caches, dist, run logs
+	rm -rf $(VENV) $(RUN_DIR) web/node_modules web/dist web/.eslintcache
+	find . -name __pycache__ -o -name "*.egg-info" -o -name .ruff_cache -o -name .pytest_cache | xargs rm -rf
+
+# ── Docker (fleet-standard build) ────────────────────────────────────────────
+# `make build` produces the production container images. See docker/.
+
+.PHONY: docker-build docker-build-backend docker-build-web
+
+IMAGE_HQ := archeshq
+
+docker-build: docker-build-backend docker-build-web ## Build backend + web Docker images
+docker-build-backend:
+	$(MAKE) -C docker build IMAGE=$(IMAGE_HQ)
+docker-build-web:
+	$(MAKE) -C docker build-web IMAGE=$(IMAGE_HQ)
+
+# ── Help ──────────────────────────────────────────────────────────────────────
+# Targets are self-documenting: text after `## ` on a target line is picked up
+# by `make help` automatically, so the listing can never drift from the rules.
+.PHONY: help
+help: ## Show this help
+	@printf '\n  \033[1m%s\033[0m\n' 'Arches-HQ'
+	@printf '  Usage: make <target> [VAR=value ...]\n'
+	@printf '\n'
+	@awk 'BEGIN {FS = ":.*?## "} /^[a-zA-Z0-9_.\/-]+:.*?## / { printf "    \033[36m%-24s\033[0m %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
+	@printf '\n'
