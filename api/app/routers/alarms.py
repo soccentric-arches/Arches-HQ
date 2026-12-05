@@ -63,6 +63,7 @@ alarm_rules_router = APIRouter(prefix="/alarm-rules", tags=["alarms"])
 
 from app.services.alarms_catalog import (  # noqa: E402 -- kept beside the layout comment
     decode_alarm_code as _decode_alarm_code,
+    encode_alarm_code as _encode_alarm_code,  # noqa: F401 -- re-exported with decode
 )
 
 
